@@ -29,59 +29,32 @@ from curobo._src.rollout.rollout_robot_cfg import RobotRolloutCfg
 from curobo._src.solver.solver_core_cfg import SolverCoreCfg
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.pose import Pose
-from curobo._src.util.logging import setup_curobo_logger
+from curobo._src.util.logging import setup_logger
 from curobo.motion_planner import MotionPlanner, MotionPlannerCfg
 from curobo.scene import Scene
 from curobo.types import ContentPath, GoalToolPose, JointState
 from curobo.viewer import ViserVisualizer
 
-wp.init()
-setup_curobo_logger("error")
+from .cost_relative_pose import RelativePoseCost
+from .pose_relative import (
+    quaternion_angle as _axis_angle_from_quat,
+)
+from .pose_relative import (
+    quaternion_conjugate as _quat_conj,
+)
+from .pose_relative import (
+    quaternion_multiply as _quat_mul,
+)
+from .pose_relative import (
+    relative_pose as _relative_pose,
+)
+from .pose_relative import (
+    rotate_vector as _rotate_vector,
+)
 
 LEFT_TOOL_FRAME = "panda_left_hand_tcp"
 RIGHT_TOOL_FRAME = "panda_right_hand_tcp"
 COORDINATE_FRAME = "/target_coordinate_frame"
-
-
-def _quat_conj(q: torch.Tensor) -> torch.Tensor:
-    """Return quaternion conjugate for ``[w, x, y, z]`` tensors."""
-    conj = q.clone()
-    conj[..., 1:4] *= -1
-    return conj
-
-
-def _quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
-    """Return Hamilton product for ``[w, x, y, z]`` tensors."""
-    q1_w, q1_xyz = q1[..., 0:1], q1[..., 1:4]
-    q2_w, q2_xyz = q2[..., 0:1], q2[..., 1:4]
-    w = q1_w * q2_w - torch.sum(q1_xyz * q2_xyz, dim=-1, keepdim=True)
-    xyz = q1_w * q2_xyz + q2_w * q1_xyz + torch.cross(q1_xyz, q2_xyz, dim=-1)
-    return torch.cat([w, xyz], dim=-1)
-
-
-def _rotate_vector(v: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-    """Rotate vectors by unit quaternions."""
-    v_quat = torch.cat([torch.zeros_like(v[..., 0:1]), v], dim=-1)
-    q_norm = q / (torch.norm(q, dim=-1, keepdim=True) + 1e-8)
-    return _quat_mul(_quat_mul(q_norm, v_quat), _quat_conj(q_norm))[..., 1:4]
-
-
-def _axis_angle_from_quat(q: torch.Tensor) -> torch.Tensor:
-    """Return axis-angle magnitude in radians from ``[w, x, y, z]`` quaternions."""
-    w = q[..., 0]
-    xyz = q[..., 1:4]
-    norm = torch.norm(xyz, dim=-1)
-    return 2.0 * torch.atan2(norm, torch.abs(w))
-
-
-def _relative_pose(primary_pose: Pose, secondary_pose: Pose) -> Pose:
-    """Return secondary pose expressed in the primary pose frame."""
-    rel_position = _rotate_vector(
-        secondary_pose.position - primary_pose.position,
-        _quat_conj(primary_pose.quaternion),
-    )
-    rel_quaternion = _quat_mul(_quat_conj(primary_pose.quaternion), secondary_pose.quaternion)
-    return Pose(position=rel_position, quaternion=rel_quaternion)
 
 
 def _cooperative_pose_from_tool_poses(left_pose: Pose, right_pose: Pose) -> Pose:
@@ -96,7 +69,9 @@ def _cooperative_pose_from_tool_poses(left_pose: Pose, right_pose: Pose) -> Pose
     )
 
 
-def _tool_poses_from_cooperative_pose(cooperative_pose: Pose, target_rel_pose: Pose) -> dict[str, Pose]:
+def _tool_poses_from_cooperative_pose(
+    cooperative_pose: Pose, target_rel_pose: Pose
+) -> dict[str, Pose]:
     """Convert a cooperative frame pose to left/right TCP goal poses."""
     half_rel_position_world = 0.5 * _rotate_vector(
         target_rel_pose.position,
@@ -205,10 +180,17 @@ def _add_to_rollout_cost_and_constraint(
     rollout_cfg: RobotRolloutCfg,
     relative_pose_cfg: RelativePoseCostCfg,
 ) -> None:
+    """Use separate soft tracking and geometric feasibility configurations."""
+    if rollout_cfg is None:
+        return
     if rollout_cfg.cost_cfg is not None:
-        rollout_cfg.cost_cfg.relative_pose_cfg = relative_pose_cfg
+        soft = relative_pose_cfg.clone()
+        soft.position_tolerance = 0.0
+        soft.orientation_tolerance = 0.0
+        soft.convert_to_binary = False
+        rollout_cfg.cost_cfg.relative_pose_cfg = soft
     if rollout_cfg.constraint_cfg is not None:
-        rollout_cfg.constraint_cfg.relative_pose_cfg = relative_pose_cfg
+        rollout_cfg.constraint_cfg.relative_pose_cfg = relative_pose_cfg.clone()
 
 
 def _iter_trajopt_rollouts(planner: MotionPlanner) -> list[RobotRollout]:
@@ -231,8 +213,7 @@ def _set_relative_pose_tracking(
             if manager.has_cost("relative_pose"):
                 cost = manager.get_cost("relative_pose")
                 if target_rel_pose is not None:
-                    cost.target_relative_pose = target_rel_pose.clone()
-                    cost.config.target_relative_pose = target_rel_pose.clone()
+                    cost.set_target_relative_pose(target_rel_pose)
                 if enabled:
                     cost.enable_cost()
                 else:
@@ -248,8 +229,31 @@ def _get_current_tool_poses(planner: MotionPlanner, current_state: JointState) -
     }
 
 
+def install_relative_pose_cost(planner: MotionPlanner) -> None:
+    """Replace only this planner's relative-pose objects before warmup/graph capture.
+
+    CuRobo's manager currently instantiates its cost class directly, ignoring class_type.
+    Replacing registered objects locally avoids global monkey patches and core source edits.
+    """
+    seen: set[int] = set()
+    for rollout in _iter_trajopt_rollouts(planner):
+        for manager in rollout._cost_manager_list:
+            if id(manager) in seen or not manager.has_cost("relative_pose"):
+                continue
+            seen.add(id(manager))
+            previous = manager.get_cost("relative_pose")
+            if isinstance(previous, RelativePoseCost):
+                continue
+            replacement = RelativePoseCost(previous.config.clone(), curobo_rotation_adjoint=True)
+            if not previous.enabled:
+                replacement.disable_cost()
+            manager.costs["relative_pose"] = replacement
+
+
 def _build_planner(args, device_cfg: DeviceCfg, relative_pose_cfg: RelativePoseCostCfg):
-    env_path = Path(args.env) if args.env else Path(__file__).parent / "config" / "collision_env.yml"
+    env_path = (
+        Path(args.env) if args.env else Path(__file__).parent / "config" / "collision_env.yml"
+    )
     with open(env_path) as file:
         scene_dict = yaml.safe_load(file)
 
@@ -260,6 +264,7 @@ def _build_planner(args, device_cfg: DeviceCfg, relative_pose_cfg: RelativePoseC
         num_ik_seeds=args.num_ik_seeds,
         num_trajopt_seeds=args.num_trajopt_seeds,
         collision_cache={"cuboid": 20},
+        device_cfg=device_cfg,
     )
     add_relative_pose_to_solver_core(planner_cfg.trajopt_solver_config.core_cfg, relative_pose_cfg)
     _add_to_rollout_cost_and_constraint(
@@ -267,12 +272,15 @@ def _build_planner(args, device_cfg: DeviceCfg, relative_pose_cfg: RelativePoseC
         relative_pose_cfg,
     )
     planner = MotionPlanner(planner_cfg)
+    install_relative_pose_cost(planner)
     _set_relative_pose_tracking(planner, enabled=False)
     return planner, Scene.create(scene_dict)
 
 
 def main() -> None:
     """Run the interactive coordinated planning demo."""
+    wp.init()
+    setup_logger("error")
     parser = argparse.ArgumentParser(description="Interactive dual-arm coordinated planning")
     parser.add_argument("--port", type=int, default=8080, help="Viser server port")
     parser.add_argument("--robot", type=str, default="dual_franka.yml", help="Robot config file")
@@ -306,7 +314,7 @@ def main() -> None:
     parser.add_argument(
         "--reject-relative-violations",
         action="store_true",
-        help="Reject coordinate-mode trajectories whose interpolated relative-pose error exceeds tolerance.",
+        help="Reject trajectories whose interpolated relative-pose error exceeds tolerance.",
     )
     args = parser.parse_args()
 
@@ -480,12 +488,9 @@ def main() -> None:
                             f"pos max={pos_max:.4f} m, pos mean={pos_mean:.4f} m, "
                             f"rot max={rot_max:.4f} rad, rot mean={rot_mean:.4f} rad"
                         )
-                        if (
-                            args.reject_relative_violations
-                            and (
-                                pos_max > args.relative_position_tolerance
-                                or rot_max > args.relative_orientation_tolerance
-                            )
+                        if args.reject_relative_violations and (
+                            pos_max > args.relative_position_tolerance
+                            or rot_max > args.relative_orientation_tolerance
                         ):
                             print("Trajectory rejected: relative-pose constraint violated.")
                             return
@@ -519,7 +524,9 @@ def main() -> None:
 
     print(f"\nViser running at http://localhost:{args.port}")
     print("  - Drag left/right target frames for ordinary dual-arm planning.")
-    print("  - Click Coordinate to record the current relative pose and use one cooperative frame.")
+    print(
+        "  - Click Coordinate to record the current relative pose and use one cooperative frame."
+    )
     print("  - Drag the cooperative frame, then click Move to plan and execute.")
     print("  - Click Coordinate again to disable relative-pose tracking.")
     print("Press Ctrl+C to exit.\n")

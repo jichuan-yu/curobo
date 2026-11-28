@@ -1,0 +1,21 @@
+# Resolved geometry from BiTrajOpt/configs/scenes/scene_shelf.yaml.
+# Metres; pose = [x, y, z, qw, qx, qy, qz]. X points into the shelf.
+cuboid:
+  back_panel:
+    dims: [0.02, 1.2, 1.05]
+    pose: [0.61, 0, 0.525, 1, 0, 0, 0]
+  left_panel:
+    dims: [0.32, 0.02, 1.05]
+    pose: [0.46, -0.61, 0.525, 1, 0, 0, 0]
+  right_panel:
+    dims: [0.32, 0.02, 1.05]
+    pose: [0.46, 0.61, 0.525, 1, 0, 0, 0]
+  ceiling:
+    dims: [0.32, 1.24, 0.02]
+    pose: [0.46, 0, 1.05, 1, 0, 0, 0]
+  top_divider:
+    dims: [0.3, 1.2, 0.02]
+    pose: [0.45, 0, 0.7, 1, 0, 0, 0]
+  bottom_divider:
+    dims: [0.3, 1.2, 0.02]
+    pose: [0.45, 0, 0.35, 1, 0, 0, 0]
