@@ -689,9 +689,11 @@ def compute_local_sdf_with_grad(
     # Signed distance: negative inside, positive outside
     signed_dist = dis_length * result.sign
 
-    # Gradient in local frame pointing toward obstacle
+    # Gradient of penetration = radius - signed_dist. Outside, point toward the
+    # closest surface; inside, point away from it. The generic collision kernel
+    # accumulates this directly, without applying another minus sign.
     grad_local = wp.vec3(0.0, 0.0, 0.0)
     if dis_length > _SDF_EPS:
-        grad_local = -delta / dis_length
+        grad_local = result.sign * delta / dis_length
 
     return wp.vec4(signed_dist, grad_local[0], grad_local[1], grad_local[2])
